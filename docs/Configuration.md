@@ -226,7 +226,8 @@ Multi-level caching enables hierarchical cache storage with automatic backfill. 
 
 * `SCCACHE_MULTILEVEL_CHAIN` comma-separated list of cache backend names to use in hierarchy (e.g., `disk,redis,s3`)
   - Order matters: left-to-right is fast-to-slow (L0, L1, L2, ...)
-  - Valid names: `disk`, `redis`, `memcached`, `s3`, `gcs`, `azure`, `gha`, `webdav`, `oss`, `cos`
+  - Valid names: `disk`, `redis`, `memcached`, `s3`, `gcs`, `gcs-fallback`, `azure`, `gha`, `webdav`, `oss`, `cos`
+  - `gcs-fallback` is a second GCS bucket, configured with the `SCCACHE_GCS_FALLBACK_*` variables (same names as `SCCACHE_GCS_*`, read-only unless `SCCACHE_GCS_FALLBACK_RW_MODE=READ_WRITE`). It is only used as a level of the chain.
   - Each level must be separately configured with its own environment variables
   - If not set, sccache uses single-level mode (legacy behavior)
 * `SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY` controls error handling on cache writes (default: `l0`)

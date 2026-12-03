@@ -174,6 +174,7 @@ pub fn sccache_client_cfg(
             azure: None,
             disk: Some(disk_cache),
             gcs: None,
+            gcs_fallback: None,
             gha: None,
             memcached: None,
             redis: None,

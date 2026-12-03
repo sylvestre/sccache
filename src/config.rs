@@ -551,6 +551,9 @@ pub struct CacheConfigs {
     pub azure: Option<AzureCacheConfig>,
     pub disk: Option<DiskCacheConfig>,
     pub gcs: Option<GCSCacheConfig>,
+    /// A second GCS bucket, usable as the `gcs-fallback` level of a multi-level
+    /// cache, typically the bucket of another region.
+    pub gcs_fallback: Option<GCSCacheConfig>,
     pub gha: Option<GHACacheConfig>,
     pub memcached: Option<MemcachedCacheConfig>,
     pub redis: Option<RedisCacheConfig>,
@@ -577,6 +580,7 @@ impl CacheConfigs {
             webdav,
             oss,
             cos,
+            gcs_fallback: _,
             multilevel: _,
         } = self;
 
@@ -609,6 +613,8 @@ impl CacheConfigs {
             "memcached" => Ok(self.memcached.clone().map(CacheType::Memcached)),
             #[cfg(feature = "gcs")]
             "gcs" => Ok(self.gcs.clone().map(CacheType::GCS)),
+            #[cfg(feature = "gcs")]
+            "gcs-fallback" => Ok(self.gcs_fallback.clone().map(CacheType::GCS)),
             #[cfg(feature = "gha")]
             "gha" => Ok(self.gha.clone().map(CacheType::GHA)),
             #[cfg(feature = "azure")]
@@ -639,6 +645,7 @@ impl CacheConfigs {
             webdav,
             oss,
             cos,
+            gcs_fallback,
             multilevel,
         } = other;
 
@@ -650,6 +657,9 @@ impl CacheConfigs {
         }
         if gcs.is_some() {
             self.gcs = gcs;
+        }
+        if gcs_fallback.is_some() {
+            self.gcs_fallback = gcs_fallback;
         }
         if gha.is_some() {
             self.gha = gha;
@@ -898,6 +908,40 @@ fn skip_cache_check_from_env() -> Result<bool> {
     Ok(bool_from_env_var("SCCACHE_SKIP_CACHE_CHECK")?.unwrap_or(false))
 }
 
+/// Read a GCS cache config from the `<prefix>_*` environment variables, such as
+/// `SCCACHE_GCS_BUCKET` for the `SCCACHE_GCS` prefix.
+fn gcs_config_from_env(prefix: &str) -> Result<Option<GCSCacheConfig>> {
+    let var = |name: &str| string_from_env_var(&format!("{prefix}_{name}"));
+    if (var("CREDENTIALS_URL").is_some() || var("OAUTH_URL").is_some() || var("KEY_PATH").is_some())
+        && var("BUCKET").is_none()
+    {
+        bail!("If setting GCS credentials, {prefix}_BUCKET and an auth mechanism need to be set.");
+    }
+
+    Ok(var("BUCKET").map(|bucket| {
+        let key_prefix = key_prefix_from_env_var(&format!("{prefix}_KEY_PREFIX"));
+
+        if var("OAUTH_URL").is_some() {
+            eprintln!("{prefix}_OAUTH_URL has been deprecated");
+            eprintln!("if you intend to use vm metadata for auth, please set correct service account instead");
+        }
+
+        let rw_mode = cache_mode_from_env_var(&format!("{prefix}_RW_MODE")).unwrap_or_else(|| {
+            warn!("No valid {prefix}_RW_MODE value was found -- defaulting to READ_ONLY.");
+            CacheModeConfig::ReadOnly
+        });
+
+        GCSCacheConfig {
+            bucket,
+            key_prefix,
+            cred_path: var("KEY_PATH"),
+            service_account: var("SERVICE_ACCOUNT"),
+            rw_mode,
+            credential_url: var("CREDENTIALS_URL"),
+        }
+    }))
+}
+
 fn config_from_env() -> Result<EnvConfig> {
     // ======= AWS =======
     let s3 = if let Some(bucket) = string_from_env_var("SCCACHE_BUCKET") {
@@ -1025,43 +1069,8 @@ fn config_from_env() -> Result<EnvConfig> {
     }
 
     // ======= GCP/GCS =======
-    if (string_from_env_var("SCCACHE_GCS_CREDENTIALS_URL").is_some()
-        || string_from_env_var("SCCACHE_GCS_OAUTH_URL").is_some()
-        || string_from_env_var("SCCACHE_GCS_KEY_PATH").is_some())
-        && string_from_env_var("SCCACHE_GCS_BUCKET").is_none()
-    {
-        bail!(
-            "If setting GCS credentials, SCCACHE_GCS_BUCKET and an auth mechanism need to be set."
-        );
-    }
-
-    let gcs = string_from_env_var("SCCACHE_GCS_BUCKET").map(|bucket| {
-        let key_prefix = key_prefix_from_env_var("SCCACHE_GCS_KEY_PREFIX");
-
-        if string_from_env_var("SCCACHE_GCS_OAUTH_URL").is_some() {
-            eprintln!("SCCACHE_GCS_OAUTH_URL has been deprecated");
-            eprintln!("if you intend to use vm metadata for auth, please set correct service account instead");
-        }
-
-        let credential_url = string_from_env_var("SCCACHE_GCS_CREDENTIALS_URL");
-
-        let cred_path = string_from_env_var("SCCACHE_GCS_KEY_PATH");
-        let service_account = string_from_env_var("SCCACHE_GCS_SERVICE_ACCOUNT");
-
-        let rw_mode = cache_mode_from_env_var("SCCACHE_GCS_RW_MODE").unwrap_or_else(|| {
-            warn!("No valid SCCACHE_GCS_RW_MODE value was found -- defaulting to READ_ONLY.");
-            CacheModeConfig::ReadOnly
-        });
-
-        GCSCacheConfig {
-            bucket,
-            key_prefix,
-            cred_path,
-            service_account,
-            rw_mode,
-            credential_url,
-        }
-    });
+    let gcs = gcs_config_from_env("SCCACHE_GCS")?;
+    let gcs_fallback = gcs_config_from_env("SCCACHE_GCS_FALLBACK")?;
 
     // ======= GHA =======
     let gha_rw_mode: CacheModeConfig =
@@ -1266,6 +1275,7 @@ fn config_from_env() -> Result<EnvConfig> {
         azure,
         disk,
         gcs,
+        gcs_fallback,
         gha,
         memcached,
         redis,
@@ -2831,6 +2841,64 @@ fn test_gcs_service_account() {
 }
 
 #[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_from_env() {
+    let cfg = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            ("SCCACHE_GCS_RW_MODE", Some("READ_WRITE")),
+            ("SCCACHE_GCS_FALLBACK_BUCKET", Some("other-bucket")),
+            ("SCCACHE_GCS_FALLBACK_KEY_PREFIX", Some("prefix")),
+            (
+                "SCCACHE_GCS_FALLBACK_CREDENTIALS_URL",
+                Some("http://example.com/creds"),
+            ),
+            ("SCCACHE_MULTILEVEL_CHAIN", Some("gcs,gcs-fallback")),
+        ],
+        config_from_env,
+    );
+
+    let cache = cfg.unwrap().cache;
+    assert_eq!(cache.gcs.as_ref().unwrap().bucket, "local-bucket");
+    assert_eq!(
+        cache.gcs_fallback,
+        Some(GCSCacheConfig {
+            bucket: "other-bucket".to_string(),
+            key_prefix: "prefix".to_string(),
+            cred_path: None,
+            service_account: None,
+            rw_mode: CacheModeConfig::ReadOnly,
+            credential_url: Some("http://example.com/creds".to_string()),
+        })
+    );
+    assert!(matches!(
+        cache.cache_type_by_name("gcs-fallback"),
+        Ok(Some(CacheType::GCS(GCSCacheConfig { ref bucket, .. }))) if bucket == "other-bucket"
+    ));
+    // The fallback bucket is never picked as the single cache.
+    let (cache_type, _) = cache.into_fallback();
+    assert!(matches!(
+        cache_type,
+        Some(CacheType::GCS(GCSCacheConfig { ref bucket, .. })) if bucket == "local-bucket"
+    ));
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallback_credentials_without_bucket() {
+    let cfg = temp_env::with_vars(
+        [(
+            "SCCACHE_GCS_FALLBACK_CREDENTIALS_URL",
+            Some("http://example.com/creds"),
+        )],
+        config_from_env,
+    );
+    assert!(cfg.is_err());
+}
+
+#[test]
 fn full_toml_parse() {
     const CONFIG_STR: &str = r#"
 server_startup_timeout_ms = 10000
@@ -3009,6 +3077,7 @@ key_prefix = "cosprefix"
                     key_prefix: "cosprefix".into(),
                     rw_mode: CacheModeConfig::ReadWrite,
                 }),
+                gcs_fallback: None,
                 multilevel: None,
             },
             dist: DistConfig {

@@ -171,6 +171,20 @@ export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY="all"
 ```
 Compilation succeeds only if all read-write levels succeed. Any write failure fails the compilation. **Best for critical environments** where cache consistency is mandatory.
 
+#### A second GCS bucket
+
+`gcs-fallback` adds a second GCS bucket to the chain, configured like `gcs`
+with the `SCCACHE_GCS_FALLBACK_*` variables and read-only by default. With one
+bucket per region, it lets a build read what another region already compiled,
+while writes, including backfills, only go to its own bucket:
+
+```bash
+export SCCACHE_MULTILEVEL_CHAIN="gcs,gcs-fallback"
+export SCCACHE_GCS_BUCKET="cache-us-east1"
+export SCCACHE_GCS_RW_MODE="READ_WRITE"
+export SCCACHE_GCS_FALLBACK_BUCKET="cache-us-central1"
+```
+
 #### Read-Only Levels
 
 Any level configured as read-only (e.g., `SCCACHE_LOCAL_RW_MODE=READ_ONLY`) is automatically skipped during writes, regardless of write policy:
