@@ -375,10 +375,39 @@ pub struct GCSCacheConfig {
     #[serde(default = "gcs_default_rw_mode")]
     pub rw_mode: CacheModeConfig,
     pub credential_url: Option<String>,
-    /// A bucket to look up when `bucket` misses, typically the bucket of another
-    /// region. Hits are copied into `bucket`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<GCSFallbackConfig>,
+    /// Buckets to look up, in order, when `bucket` misses, typically the bucket
+    /// of another region. Hits are copied into `bucket`. In the config file,
+    /// either a single table or an array of tables.
+    #[serde(
+        default,
+        deserialize_with = "one_or_many_gcs_fallbacks",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub fallback: Vec<GCSFallbackConfig>,
+}
+
+fn one_or_many_gcs_fallbacks<'de, D>(deserializer: D) -> StdResult<Vec<GCSFallbackConfig>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OneOrMany;
+    impl<'de> de::Visitor<'de> for OneOrMany {
+        type Value = Vec<GCSFallbackConfig>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a fallback table or an array of fallback tables")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> StdResult<Self::Value, A::Error> {
+            GCSFallbackConfig::deserialize(de::value::MapAccessDeserializer::new(map))
+                .map(|fallback| vec![fallback])
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> StdResult<Self::Value, A::Error> {
+            Vec::deserialize(de::value::SeqAccessDeserializer::new(seq))
+        }
+    }
+    deserializer.deserialize_any(OneOrMany)
 }
 
 /// The fallback bucket of a GCS cache. It is always read-only, and has no
@@ -404,19 +433,7 @@ impl GCSFallbackConfig {
             service_account: self.service_account.clone(),
             rw_mode: CacheModeConfig::ReadOnly,
             credential_url: self.credential_url.clone(),
-            fallback: None,
-        }
-    }
-}
-
-impl From<GCSCacheConfig> for GCSFallbackConfig {
-    fn from(config: GCSCacheConfig) -> Self {
-        GCSFallbackConfig {
-            bucket: config.bucket,
-            key_prefix: config.key_prefix,
-            cred_path: config.cred_path,
-            service_account: config.service_account,
-            credential_url: config.credential_url,
+            fallback: Vec::new(),
         }
     }
 }
@@ -717,8 +734,12 @@ impl CacheConfigs {
         if let Some(mut gcs) = gcs {
             // A GCS cache set in the environment replaces the one of the config
             // file, but keeps its fallback unless it has its own.
-            if gcs.fallback.is_none() {
-                gcs.fallback = self.gcs.take().and_then(|file_gcs| file_gcs.fallback);
+            if gcs.fallback.is_empty() {
+                gcs.fallback = self
+                    .gcs
+                    .take()
+                    .map(|file_gcs| file_gcs.fallback)
+                    .unwrap_or_default();
             }
             self.gcs = Some(gcs);
         }
@@ -914,7 +935,7 @@ pub fn try_read_config_file<T: DeserializeOwned>(path: &Path) -> Result<Option<T
 pub struct EnvConfig {
     cache: CacheConfigs,
     /// SCCACHE_GCS_FALLBACK_*, for the GCS cache of the merged config.
-    gcs_fallback: Option<GCSFallbackConfig>,
+    gcs_fallback: Vec<GCSFallbackConfig>,
     basedirs: Option<Vec<String>>,
     dist_cache_dir: Option<PathBuf>,
     client_side_mode: Option<bool>,
@@ -1004,8 +1025,67 @@ fn gcs_config_from_env(prefix: &str) -> Result<Option<GCSCacheConfig>> {
         service_account: var("SERVICE_ACCOUNT"),
         rw_mode: CacheModeConfig::ReadOnly,
         credential_url: var("CREDENTIALS_URL"),
-        fallback: None,
+        fallback: Vec::new(),
     }))
+}
+
+/// The fallback buckets from SCCACHE_GCS_FALLBACK_*. Each variable is a comma
+/// separated list: SCCACHE_GCS_FALLBACK_BUCKET has one entry per bucket, and the
+/// other variables have either one entry per bucket, matched by position, or a
+/// single one that applies to all of them.
+fn gcs_fallbacks_from_env() -> Result<Vec<GCSFallbackConfig>> {
+    const PREFIX: &str = "SCCACHE_GCS_FALLBACK";
+    let list = |name: &str| -> Option<Vec<String>> {
+        string_from_env_var(&format!("{PREFIX}_{name}"))
+            .map(|value| value.split(',').map(|s| s.trim().to_owned()).collect())
+    };
+    let Some(buckets) = list("BUCKET") else {
+        if list("CREDENTIALS_URL").is_some() || list("KEY_PATH").is_some() {
+            bail!(
+                "If setting GCS credentials, {PREFIX}_BUCKET and an auth mechanism need to be set."
+            );
+        }
+        return Ok(Vec::new());
+    };
+    if buckets.iter().any(String::is_empty) {
+        bail!("{PREFIX}_BUCKET has an empty bucket name");
+    }
+    let per_bucket = |name: &str| -> Result<Vec<Option<String>>> {
+        let values = match list(name) {
+            None => return Ok(vec![None; buckets.len()]),
+            Some(values) => values,
+        };
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|s| Some(s).filter(|s| !s.is_empty()))
+            .collect();
+        match values.len() {
+            1 => Ok(vec![values[0].clone(); buckets.len()]),
+            n if n == buckets.len() => Ok(values),
+            n => bail!(
+                "{PREFIX}_{name} has {n} entries, but {PREFIX}_BUCKET has {}: give one for all buckets, or one per bucket",
+                buckets.len()
+            ),
+        }
+    };
+    let key_prefixes = per_bucket("KEY_PREFIX")?;
+    let cred_paths = per_bucket("KEY_PATH")?;
+    let service_accounts = per_bucket("SERVICE_ACCOUNT")?;
+    let credential_urls = per_bucket("CREDENTIALS_URL")?;
+    Ok(buckets
+        .into_iter()
+        .enumerate()
+        .map(|(i, bucket)| GCSFallbackConfig {
+            bucket,
+            key_prefix: key_prefixes[i]
+                .as_deref()
+                .map(|s| s.trim_end_matches('/').to_owned())
+                .unwrap_or_default(),
+            cred_path: cred_paths[i].clone(),
+            service_account: service_accounts[i].clone(),
+            credential_url: credential_urls[i].clone(),
+        })
+        .collect())
 }
 
 fn config_from_env() -> Result<EnvConfig> {
@@ -1154,7 +1234,7 @@ fn config_from_env() -> Result<EnvConfig> {
     });
     // Attached to the GCS cache once the config file is merged, since that cache
     // can come from either.
-    let gcs_fallback = gcs_config_from_env("SCCACHE_GCS_FALLBACK")?.map(GCSFallbackConfig::from);
+    let gcs_fallback = gcs_fallbacks_from_env()?;
 
     // ======= GHA =======
     let gha_rw_mode: CacheModeConfig =
@@ -1536,13 +1616,13 @@ impl Config {
         } = env_conf;
         conf_caches.merge(cache);
 
-        if let Some(fallback) = env_gcs_fallback {
+        if !env_gcs_fallback.is_empty() {
             let Some(gcs) = conf_caches.gcs.as_mut() else {
                 bail!(
                     "SCCACHE_GCS_FALLBACK_BUCKET requires a GCS cache: set SCCACHE_GCS_BUCKET or [cache.gcs]."
                 );
             };
-            gcs.fallback = Some(fallback);
+            gcs.fallback = env_gcs_fallback;
         }
 
         let error_log_max_size = env_error_log_max_size.or(file_error_log_max_size);
@@ -2963,13 +3043,116 @@ fn test_gcs_fallback_from_env() {
     assert_eq!(gcs.rw_mode, CacheModeConfig::ReadWrite);
     assert_eq!(
         gcs.fallback,
-        Some(GCSFallbackConfig {
+        vec![GCSFallbackConfig {
             bucket: "other-bucket".to_string(),
             key_prefix: "prefix".to_string(),
             cred_path: None,
             service_account: None,
             credential_url: Some("http://example.com/creds".to_string()),
-        })
+        }]
+    );
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallbacks_from_env() {
+    let env_conf = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            ("SCCACHE_GCS_FALLBACK_BUCKET", Some("bucket-a, bucket-b")),
+            ("SCCACHE_GCS_FALLBACK_KEY_PREFIX", Some("prefix/")),
+            (
+                "SCCACHE_GCS_FALLBACK_CREDENTIALS_URL",
+                Some("http://example.com/a,"),
+            ),
+        ],
+        config_from_env,
+    )
+    .unwrap();
+    let config = Config::from_env_and_file_configs(env_conf, FileConfig::default()).unwrap();
+
+    let fallback = config.cache_configs.gcs.unwrap().fallback;
+    assert_eq!(
+        fallback,
+        vec![
+            GCSFallbackConfig {
+                bucket: "bucket-a".to_string(),
+                key_prefix: "prefix".to_string(),
+                cred_path: None,
+                service_account: None,
+                credential_url: Some("http://example.com/a".to_string()),
+            },
+            GCSFallbackConfig {
+                bucket: "bucket-b".to_string(),
+                key_prefix: "prefix".to_string(),
+                cred_path: None,
+                service_account: None,
+                credential_url: None,
+            },
+        ]
+    );
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallbacks_from_env_count_mismatch() {
+    let err = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            ("SCCACHE_GCS_FALLBACK_BUCKET", Some("a,b,c")),
+            ("SCCACHE_GCS_FALLBACK_CREDENTIALS_URL", Some("u1,u2")),
+        ],
+        config_from_env,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("SCCACHE_GCS_FALLBACK_CREDENTIALS_URL has 2 entries"),
+        "{err}"
+    );
+}
+
+#[test]
+#[serial(config_from_env)]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallbacks_from_env_empty_bucket() {
+    let err = temp_env::with_vars(
+        [
+            ("SCCACHE_GCS_BUCKET", Some("local-bucket")),
+            ("SCCACHE_GCS_FALLBACK_BUCKET", Some("a,,b")),
+        ],
+        config_from_env,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("empty bucket name"), "{err}");
+}
+
+#[test]
+#[cfg(feature = "gcs")]
+fn test_gcs_fallbacks_toml_array() {
+    let many: FileConfig = toml::from_str(
+        r#"
+[cache.gcs]
+bucket = "local-bucket"
+key_prefix = ""
+[[cache.gcs.fallback]]
+bucket = "bucket-a"
+[[cache.gcs.fallback]]
+bucket = "bucket-b"
+credential_url = "http://example.com/b"
+"#,
+    )
+    .unwrap();
+    let many = many.cache.gcs.unwrap().fallback;
+    assert_eq!(
+        many.iter().map(|f| f.bucket.as_str()).collect::<Vec<_>>(),
+        ["bucket-a", "bucket-b"]
+    );
+    assert_eq!(
+        many[1].credential_url.as_deref(),
+        Some("http://example.com/b")
     );
 }
 
@@ -2994,7 +3177,7 @@ key_prefix = ""
 
     let gcs = config.cache_configs.gcs.unwrap();
     assert_eq!(gcs.bucket, "file-bucket");
-    assert_eq!(gcs.fallback.unwrap().bucket, "other-bucket");
+    assert_eq!(gcs.fallback[0].bucket, "other-bucket");
 }
 
 #[test]
@@ -3022,7 +3205,7 @@ key_prefix = ""
 
     let gcs = config.cache_configs.gcs.unwrap();
     assert_eq!(gcs.bucket, "env-bucket");
-    assert_eq!(gcs.fallback.unwrap().bucket, "other-bucket");
+    assert_eq!(gcs.fallback[0].bucket, "other-bucket");
 }
 
 #[test]
@@ -3043,7 +3226,9 @@ key_prefix = "prefix"
     .unwrap();
     let gcs = configs.gcs.unwrap();
     assert_eq!(gcs.bucket, "local-bucket");
-    let fallback = gcs.fallback.unwrap();
+    let [fallback] = gcs.fallback.as_slice() else {
+        panic!("one fallback: {:?}", gcs.fallback);
+    };
     assert_eq!(fallback.bucket, "other-bucket");
     assert_eq!(fallback.key_prefix, "prefix");
 }
@@ -3282,7 +3467,7 @@ key_prefix = "cosprefix"
                     rw_mode: CacheModeConfig::ReadOnly,
                     key_prefix: "prefix".into(),
                     credential_url: None,
-                    fallback: None,
+                    fallback: Vec::new(),
                 }),
                 gha: Some(GHACacheConfig {
                     enabled: true,

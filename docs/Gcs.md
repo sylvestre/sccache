@@ -13,24 +13,34 @@ sharing a bucket with another application.
 
 ## Fallback bucket
 
-`SCCACHE_GCS_FALLBACK_BUCKET` names a second bucket to look up when an entry
-is not in `SCCACHE_GCS_BUCKET`, typically the bucket of another region when
-each region has its own. The fallback is always read-only: a hit there is
-copied into `SCCACHE_GCS_BUCKET`, and new entries are only written to
-`SCCACHE_GCS_BUCKET`. It has its own `SCCACHE_GCS_FALLBACK_KEY_PREFIX`,
+`SCCACHE_GCS_FALLBACK_BUCKET` names other buckets to look up when an entry is
+not in `SCCACHE_GCS_BUCKET`, typically the bucket of another region when each
+region has its own. It is a comma separated list, and the buckets are looked up
+in order. The fallbacks are always read-only: a hit there is copied into
+`SCCACHE_GCS_BUCKET`, and new entries are only written to `SCCACHE_GCS_BUCKET`.
+They have their own `SCCACHE_GCS_FALLBACK_KEY_PREFIX`,
 `SCCACHE_GCS_FALLBACK_CREDENTIALS_URL`, `SCCACHE_GCS_FALLBACK_KEY_PATH` and
 `SCCACHE_GCS_FALLBACK_SERVICE_ACCOUNT`, since another bucket may need other
-credentials.
+credentials. Each of them is either a single value, used for all the fallback
+buckets, or a comma separated list with one entry per bucket, matched by
+position. An empty entry leaves the setting unset for that bucket.
 
-The two buckets form a [multi-level cache](MultiLevel.md), so
-`sccache --show-stats` reports each one separately. Both show as `(gcs)`: their
-location, which names the bucket, tells them apart. In an explicit
-`SCCACHE_MULTILEVEL_CHAIN`, the fallback comes right after `gcs`.
+```sh
+export SCCACHE_GCS_BUCKET=sccache-l1-us-east1
+export SCCACHE_GCS_FALLBACK_BUCKET=sccache-l3-us-east1,sccache-l1-us-central1
+export SCCACHE_GCS_FALLBACK_CREDENTIALS_URL=http://example.com/l3-ro,http://example.com/l1-us-central1
+```
 
-In the configuration file, the fallback is a `[cache.gcs.fallback]` table with
+The buckets form a [multi-level cache](MultiLevel.md), so
+`sccache --show-stats` reports each one separately. They all show as `(gcs)`:
+their location, which names the bucket, tells them apart. In an explicit
+`SCCACHE_MULTILEVEL_CHAIN`, the fallbacks come right after `gcs`.
+
+In the configuration file, a fallback is a `[cache.gcs.fallback]` table with
 `bucket`, and optionally `key_prefix`, `cred_path`, `service_account` and
-`credential_url`. It has no `rw_mode`, since it is always read-only, and no
-fallback of its own.
+`credential_url`. For several fallbacks, use a `[[cache.gcs.fallback]]` table
+for each of them. A fallback has no `rw_mode`, since it is always read-only,
+and no fallback of its own.
 
 ## Credentials
 

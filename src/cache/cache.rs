@@ -82,7 +82,7 @@ pub fn build_single_cache(
             rw_mode,
             service_account,
             credential_url,
-            // Built as its own level, see gcs_fallback_storage.
+            // Built as their own levels, see gcs_fallback_storages.
             fallback: _,
         }) => {
             debug!("Init gcs cache with bucket {bucket}, key_prefix {key_prefix}");
@@ -270,28 +270,32 @@ pub fn build_single_cache(
     }
 }
 
-/// The read-only storage for the fallback bucket of a GCS cache, if it has one.
-/// It goes right after the cache itself in a multi-level chain.
-pub fn gcs_fallback_storage(
+/// The read-only storages for the fallback buckets of a GCS cache, in order.
+/// They go right after the cache itself in a multi-level chain.
+pub fn gcs_fallback_storages(
     cache_type: &CacheType,
     basedirs: &[Vec<u8>],
     skip_cache_check: bool,
-) -> Result<Option<Arc<dyn Storage>>> {
+) -> Result<Vec<Arc<dyn Storage>>> {
     #[cfg(feature = "gcs")]
-    if let CacheType::GCS(config::GCSCacheConfig {
-        fallback: Some(fallback),
-        ..
-    }) = cache_type
-    {
-        debug!("Init gcs fallback cache with bucket {}", fallback.bucket);
-        let fallback = CacheType::GCS(fallback.cache_config());
-        return build_single_cache(&fallback, basedirs, skip_cache_check)
-            .context("Failed to build the gcs fallback cache")
-            .map(Some);
+    if let CacheType::GCS(config::GCSCacheConfig { fallback, .. }) = cache_type {
+        return fallback
+            .iter()
+            .map(|fallback| {
+                debug!("Init gcs fallback cache with bucket {}", fallback.bucket);
+                let fallback_type = CacheType::GCS(fallback.cache_config());
+                build_single_cache(&fallback_type, basedirs, skip_cache_check).with_context(|| {
+                    format!(
+                        "Failed to build the gcs fallback cache for {}",
+                        fallback.bucket
+                    )
+                })
+            })
+            .collect();
     }
     #[cfg(not(feature = "gcs"))]
     let _ = (cache_type, basedirs, skip_cache_check);
-    Ok(None)
+    Ok(Vec::new())
 }
 
 /// Get a suitable `Storage` implementation from configuration.
@@ -310,11 +314,13 @@ pub fn storage_from_config(
     if let Some(cache_type) = &config.cache {
         debug!("Configuring single cache from CacheType");
         let storage = build_single_cache(cache_type, &config.basedirs, config.skip_cache_check)?;
-        if let Some(fallback) =
-            gcs_fallback_storage(cache_type, &config.basedirs, config.skip_cache_check)?
-        {
-            debug!("Adding the gcs fallback as a second cache level");
-            return Ok(Arc::new(MultiLevelStorage::new(vec![storage, fallback])));
+        let fallbacks =
+            gcs_fallback_storages(cache_type, &config.basedirs, config.skip_cache_check)?;
+        if !fallbacks.is_empty() {
+            debug!("Adding {} gcs fallback cache levels", fallbacks.len());
+            let mut levels = vec![storage];
+            levels.extend(fallbacks);
+            return Ok(Arc::new(MultiLevelStorage::new(levels)));
         }
         return Ok(storage);
     }
@@ -364,9 +370,9 @@ mod test {
             .unwrap()
     }
 
-    /// A writable GCS cache on `local-bucket` with `other-bucket` as fallback.
+    /// A writable GCS cache on `local-bucket` with `fallbacks` as fallbacks.
     #[cfg(feature = "gcs")]
-    fn gcs_with_fallback() -> config::GCSCacheConfig {
+    fn gcs_with_fallbacks(fallbacks: &[&str]) -> config::GCSCacheConfig {
         config::GCSCacheConfig {
             bucket: "local-bucket".to_string(),
             key_prefix: String::new(),
@@ -374,14 +380,23 @@ mod test {
             service_account: None,
             rw_mode: CacheModeConfig::ReadWrite,
             credential_url: None,
-            fallback: Some(config::GCSFallbackConfig {
-                bucket: "other-bucket".to_string(),
-                key_prefix: String::new(),
-                cred_path: None,
-                service_account: None,
-                credential_url: None,
-            }),
+            fallback: fallbacks
+                .iter()
+                .map(|bucket| config::GCSFallbackConfig {
+                    bucket: bucket.to_string(),
+                    key_prefix: String::new(),
+                    cred_path: None,
+                    service_account: None,
+                    credential_url: None,
+                })
+                .collect(),
         }
+    }
+
+    /// A writable GCS cache on `local-bucket` with `other-bucket` as fallback.
+    #[cfg(feature = "gcs")]
+    fn gcs_with_fallback() -> config::GCSCacheConfig {
+        gcs_with_fallbacks(&["other-bucket"])
     }
 
     #[cfg(feature = "gcs")]
@@ -413,12 +428,38 @@ mod test {
         let runtime = test_runtime();
         let _guard = runtime.enter();
         // Skipping the storage check makes check() report the configured mode.
-        let fallback = gcs_fallback_storage(&CacheType::GCS(gcs_with_fallback()), &[], true)
-            .unwrap()
-            .expect("a fallback storage");
+        let fallbacks = gcs_fallback_storages(
+            &CacheType::GCS(gcs_with_fallbacks(&["bucket-a", "bucket-b"])),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(fallbacks.len(), 2);
         runtime.block_on(async {
-            assert!(matches!(fallback.check().await, Ok(CacheMode::ReadOnly)));
+            for fallback in fallbacks {
+                assert!(matches!(fallback.check().await, Ok(CacheMode::ReadOnly)));
+            }
         });
+    }
+
+    #[test]
+    #[cfg(feature = "gcs")]
+    fn test_gcs_fallbacks_are_levels_in_order() {
+        let runtime = test_runtime();
+        let config = Config {
+            cache: Some(CacheType::GCS(gcs_with_fallbacks(&[
+                "bucket-a", "bucket-b",
+            ]))),
+            ..Default::default()
+        };
+
+        let _guard = runtime.enter();
+        let storage = storage_from_config(&config, runtime.handle()).unwrap();
+        let locations = level_locations(&storage);
+        assert_eq!(locations.len(), 3, "{locations:?}");
+        assert!(locations[0].contains("local-bucket"), "{locations:?}");
+        assert!(locations[1].contains("bucket-a"), "{locations:?}");
+        assert!(locations[2].contains("bucket-b"), "{locations:?}");
     }
 
     #[test]

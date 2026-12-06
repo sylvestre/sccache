@@ -114,7 +114,8 @@ bucket = "bucket"
 key_prefix = "prefix"
 
 # Optional bucket to look up when [cache.gcs] misses. It is always read-only,
-# so it takes no rw_mode, and it can't have a fallback of its own.
+# so it takes no rw_mode, and it can't have a fallback of its own. For several
+# buckets, looked up in order, use [[cache.gcs.fallback]] for each of them.
 [cache.gcs.fallback]
 bucket = "other-bucket"
 key_prefix = "prefix"
@@ -328,7 +329,7 @@ The full url appears then as `redis://user:passwd@1.2.3.4:6379/?db=1`.
 * `SCCACHE_GCS_CREDENTIALS_URL`
 * `SCCACHE_GCS_KEY_PATH`
 * `SCCACHE_GCS_RW_MODE`
-* `SCCACHE_GCS_FALLBACK_BUCKET` a read-only bucket to look up when `SCCACHE_GCS_BUCKET` misses, see [Gcs.md](Gcs.md#fallback-bucket). `SCCACHE_GCS_FALLBACK_KEY_PREFIX`, `SCCACHE_GCS_FALLBACK_CREDENTIALS_URL`, `SCCACHE_GCS_FALLBACK_KEY_PATH` and `SCCACHE_GCS_FALLBACK_SERVICE_ACCOUNT` configure it like their `SCCACHE_GCS_*` counterparts.
+* `SCCACHE_GCS_FALLBACK_BUCKET` a comma separated list of read-only buckets to look up, in order, when `SCCACHE_GCS_BUCKET` misses, see [Gcs.md](Gcs.md#fallback-bucket). `SCCACHE_GCS_FALLBACK_KEY_PREFIX`, `SCCACHE_GCS_FALLBACK_CREDENTIALS_URL`, `SCCACHE_GCS_FALLBACK_KEY_PATH` and `SCCACHE_GCS_FALLBACK_SERVICE_ACCOUNT` configure it like their `SCCACHE_GCS_*` counterparts.
 
 #### azure
 
