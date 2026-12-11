@@ -326,6 +326,10 @@ pub struct MultiLevelStorage {
     atomic_stats: Vec<Arc<AtomicLevelStats>>,
     /// Base directories for path normalization, propagated to compiler pipeline
     basedirs: Vec<Vec<u8>>,
+    /// CacheMode per level, populated once by check() and reused in put_raw().
+    /// Avoids calling check() on every write, which would hammer shared objects
+    /// (e.g. GCS .sccache_check) and trigger remote rate limits (bug 2101726).
+    cached_modes: Vec<std::sync::OnceLock<CacheMode>>,
 }
 
 impl MultiLevelStorage {
@@ -357,12 +361,16 @@ impl MultiLevelStorage {
     ) -> Self {
         let atomic_stats = AtomicLevelStats::from_levels(&levels);
         let basedirs = Self::collect_basedirs(&levels);
+        let cached_modes = (0..levels.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
 
         MultiLevelStorage {
             levels,
             write_error_policy,
             atomic_stats,
             basedirs,
+            cached_modes,
         }
     }
 
@@ -534,8 +542,17 @@ impl MultiLevelStorage {
     /// Write to levels starting from `start_idx` asynchronously
     async fn write_remaining_levels_async(&self, key: &str, data: &Bytes, start_idx: usize) {
         for (idx, level) in self.levels.iter().enumerate().skip(start_idx) {
-            // Check if level is read-only before spawning task
-            if matches!(level.check().await, Ok(CacheMode::ReadOnly)) {
+            let is_read_only = match self.cached_modes.get(idx).and_then(|c| c.get()) {
+                Some(mode) => matches!(mode, CacheMode::ReadOnly),
+                None => {
+                    let mode = level.check().await.unwrap_or(CacheMode::ReadOnly);
+                    if let Some(lock) = self.cached_modes.get(idx) {
+                        let _ = lock.set(mode);
+                    }
+                    matches!(mode, CacheMode::ReadOnly)
+                }
+            };
+            if is_read_only {
                 debug!("Level {} is read-only, skipping write", idx);
                 continue;
             }
@@ -675,7 +692,17 @@ impl CacheStorage for MultiLevelStorage {
                 // Fail only if L0 write fails (unless L0 is read-only)
                 if let Some(l0) = self.levels.first() {
                     // Check if L0 is read-only before attempting write
-                    if matches!(l0.check().await, Ok(CacheMode::ReadOnly)) {
+                    let l0_read_only = match self.cached_modes.first().and_then(|c| c.get()) {
+                        Some(mode) => matches!(mode, CacheMode::ReadOnly),
+                        None => {
+                            let mode = l0.check().await.unwrap_or(CacheMode::ReadWrite);
+                            if let Some(lock) = self.cached_modes.first() {
+                                let _ = lock.set(mode);
+                            }
+                            matches!(mode, CacheMode::ReadOnly)
+                        }
+                    };
+                    if l0_read_only {
                         debug!("Level 0 is read-only, skipping L0 write");
                     } else {
                         // Attempt write and propagate errors
@@ -789,12 +816,17 @@ impl CacheStorage for MultiLevelStorage {
         }
         for (idx, level) in self.levels.iter().enumerate() {
             match level.check().await {
-                Ok(CacheMode::ReadOnly) => {
-                    debug!("Cache level {} is read-only", idx);
-                }
-                Ok(CacheMode::ReadWrite) => {
-                    result = CacheMode::ReadWrite;
-                    trace!("Cache level {} is read-write", idx);
+                Ok(mode) => {
+                    let _ = self.cached_modes[idx].set(mode);
+                    match mode {
+                        CacheMode::ReadOnly => {
+                            debug!("Cache level {} is read-only", idx);
+                        }
+                        CacheMode::ReadWrite => {
+                            result = CacheMode::ReadWrite;
+                            trace!("Cache level {} is read-write", idx);
+                        }
+                    }
                 }
                 Err(error)
                     if self.write_error_policy == WriteErrorPolicy::All
