@@ -24,6 +24,7 @@ use std::env;
 use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 use tempfile::Builder as TempBuilder;
 use tokio::runtime::Builder as RuntimeBuilder;
@@ -1339,5 +1340,189 @@ fn test_put_mode_all_skips_readonly() {
             cache_l2.get("test_key").await.unwrap(),
             Cache::Hit(_)
         ));
+    });
+}
+
+/// Storage mock that counts how many times check() is called.
+/// Used to verify that MultiLevelStorage does not call check() on every put(),
+/// which would hammer rate-limited remote objects (e.g. GCS .sccache_check).
+struct CheckCountingStorage {
+    inner: InMemoryStorage,
+    check_count: Arc<AtomicUsize>,
+    mode: CacheMode,
+}
+
+impl CheckCountingStorage {
+    fn new(mode: CacheMode) -> (Self, Arc<AtomicUsize>) {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let storage = Self {
+            inner: InMemoryStorage::new(),
+            check_count: Arc::clone(&counter),
+            mode,
+        };
+        (storage, counter)
+    }
+}
+
+#[async_trait]
+impl Storage for CheckCountingStorage {
+    async fn get(&self, key: &str) -> Result<Cache> {
+        self.inner.get(key).await
+    }
+
+    async fn put(&self, key: &str, entry: CacheWrite) -> Result<Duration> {
+        self.inner.put(key, entry).await
+    }
+
+    async fn check(&self) -> Result<CacheMode> {
+        self.check_count.fetch_add(1, AtomicOrdering::SeqCst);
+        Ok(self.mode)
+    }
+
+    async fn get_raw(&self, key: &str) -> Result<Option<Bytes>> {
+        self.inner.get_raw(key).await
+    }
+
+    async fn put_raw(&self, key: &str, data: Bytes) -> Result<Duration> {
+        self.inner.put_raw(key, data).await
+    }
+
+    fn location(&self) -> String {
+        format!("CheckCounting({})", self.inner.location())
+    }
+
+    async fn current_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn max_size(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+/// Regression test for the GCS fallback bucket rate-limit bug (bug 2101726).
+///
+/// With SCCACHE_GCS_FALLBACK_BUCKET, MultiLevelStorage wraps the GCS cache.
+/// Before the fix, check() was called on every put() — once per level in
+/// write_remaining_levels_async and once more in the WriteErrorPolicy::L0 path.
+/// Each check() call read *and* wrote .sccache_check, hammering GCS's per-object
+/// write rate limit (~1/s), causing 429s and turning all builds ReadOnly.
+///
+/// After the fix, check() is called at most once per level for the lifetime of
+/// the server (via OnceLock). Subsequent puts reuse the cached CacheMode.
+#[test]
+fn test_check_called_once_per_level_not_per_put() {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let (l0, l0_checks) = CheckCountingStorage::new(CacheMode::ReadWrite);
+    let (l1, l1_checks) = CheckCountingStorage::new(CacheMode::ReadWrite);
+
+    let storage = MultiLevelStorage::new(vec![
+        Arc::new(l0) as Arc<dyn Storage>,
+        Arc::new(l1) as Arc<dyn Storage>,
+    ]);
+
+    const N_PUTS: usize = 10;
+
+    runtime.block_on(async {
+        // Warm up the cached modes with an explicit check() call, as the server does
+        // at startup via SccacheServer::check().
+        storage.check().await.unwrap();
+
+        // Each level should have been checked exactly once so far.
+        assert_eq!(
+            l0_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L0 check() should be called once during startup check"
+        );
+        assert_eq!(
+            l1_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L1 check() should be called once during startup check"
+        );
+
+        // Now perform N puts.
+        for i in 0..N_PUTS {
+            let entry = CacheWrite::new();
+            storage
+                .put(&format!("key_{}", i), entry)
+                .await
+                .unwrap();
+        }
+
+        // Allow background async writes to L1 to complete.
+        sleep(Duration::from_millis(200)).await;
+
+        // The critical assertion: check() must NOT have been called again.
+        // Before the fix, every put() triggered check() on each level, so after
+        // N puts there would be O(N) calls instead of 1.
+        assert_eq!(
+            l0_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L0 check() must not be called on every put (got {} calls for {} puts; expected 1)",
+            l0_checks.load(AtomicOrdering::SeqCst),
+            N_PUTS
+        );
+        assert_eq!(
+            l1_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L1 check() must not be called on every put (got {} calls for {} puts; expected 1)",
+            l1_checks.load(AtomicOrdering::SeqCst),
+            N_PUTS
+        );
+    });
+}
+
+/// Companion test: when check() has NOT been called first (OnceLock empty),
+/// write_remaining_levels_async falls back to calling the real check() once,
+/// then the result is cached for all subsequent puts.
+#[test]
+fn test_check_fallback_when_cache_cold() {
+    let runtime = RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+
+    let (l0, l0_checks) = CheckCountingStorage::new(CacheMode::ReadWrite);
+    let (l1, l1_checks) = CheckCountingStorage::new(CacheMode::ReadWrite);
+
+    let storage = MultiLevelStorage::new(vec![
+        Arc::new(l0) as Arc<dyn Storage>,
+        Arc::new(l1) as Arc<dyn Storage>,
+    ]);
+
+    const N_PUTS: usize = 10;
+
+    runtime.block_on(async {
+        // No explicit check() call — OnceLock is cold.
+        // The first put will call check() on each level to populate the cache.
+        for i in 0..N_PUTS {
+            let entry = CacheWrite::new();
+            storage
+                .put(&format!("key_{}", i), entry)
+                .await
+                .unwrap();
+        }
+
+        sleep(Duration::from_millis(200)).await;
+
+        // L0: check() is called once by the WriteErrorPolicy::L0 path on the first put,
+        // then the OnceLock is populated and subsequent puts skip it.
+        assert_eq!(
+            l0_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L0 check() should be called exactly once (first put cold-starts the cache)"
+        );
+        // L1: same — write_remaining_levels_async calls check() once on first put.
+        assert_eq!(
+            l1_checks.load(AtomicOrdering::SeqCst),
+            1,
+            "L1 check() should be called exactly once (first put cold-starts the cache)"
+        );
     });
 }
