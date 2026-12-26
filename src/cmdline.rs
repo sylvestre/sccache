@@ -14,7 +14,7 @@
 
 use crate::errors::*;
 use clap::{Arg, ArgAction, ArgGroup, ValueEnum, error::ErrorKind, parser::ValueSource};
-use same_file::is_same_file;
+use same_file::Handle;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -224,11 +224,20 @@ fn get_clap_command() -> clap::Command {
 /// Find the first `name` in `path` that is not `self_exe`, so that a link to
 /// sccache named after a compiler wraps the real compiler further down PATH.
 /// Files are compared by identity, which catches symlinks as well as hardlinks.
-/// A candidate that cannot be opened is skipped.
-fn find_real_command(name: &OsStr, path: &OsStr, cwd: &Path, self_exe: &Path) -> Option<PathBuf> {
-    which_in_all(name, Some(path), cwd)
-        .ok()?
-        .find(|p| is_same_file(p, self_exe).is_ok_and(|same| !same))
+/// A candidate that cannot be opened is skipped, but `self_exe` has to be
+/// readable: nothing can be compared without it.
+fn find_real_command(
+    name: &OsStr,
+    path: &OsStr,
+    cwd: &Path,
+    self_exe: &Path,
+) -> Result<Option<PathBuf>> {
+    let self_handle = Handle::from_path(self_exe)
+        .with_context(|| format!("failed to open `{}` to identify it", self_exe.display()))?;
+    Ok(which_in_all(name, Some(path), cwd)
+        .into_iter()
+        .flatten()
+        .find(|p| Handle::from_path(p).is_ok_and(|handle| handle != self_handle)))
 }
 
 /// Parse the commandline args into a `Result<Command>` to execute.
@@ -265,7 +274,7 @@ pub fn try_parse() -> Result<Command> {
                         // Without a real $name to wrap, we would end up wrapping
                         // ourselves and recursing forever (e.g. via `$name -vV`).
                         let Some(full_path) =
-                            find_real_command(exe_filename, &path, &cwd, &self_exe)
+                            find_real_command(exe_filename, &path, &cwd, &self_exe)?
                         else {
                             bail!(
                                 "`{}` not found in PATH (`{}` is {} itself and cannot wrap itself)",
@@ -438,14 +447,18 @@ mod tests {
 
         let path = std::env::join_paths(&dirs).unwrap();
         assert_eq!(
-            find_real_command("cc".as_ref(), &path, tmp.path(), &self_exe),
+            find_real_command("cc".as_ref(), &path, tmp.path(), &self_exe).unwrap(),
             Some(real)
         );
+
+        // Not being able to identify sccache is not the same as "not found".
+        let missing = tmp.path().join("missing");
+        assert!(find_real_command("cc".as_ref(), &path, tmp.path(), &missing).is_err());
 
         // Without the real one, there is nothing to wrap.
         let path = std::env::join_paths(&dirs[..2]).unwrap();
         assert_eq!(
-            find_real_command("cc".as_ref(), &path, tmp.path(), &self_exe),
+            find_real_command("cc".as_ref(), &path, tmp.path(), &self_exe).unwrap(),
             None
         );
     }
