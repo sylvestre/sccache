@@ -1042,8 +1042,8 @@ pub fn run_command(cmd: Command) -> Result<i32> {
                 daemonize(&preserve)?;
                 // A per-process log path named the file after the pid this
                 // process had before daemonizing.
-                let (f, log_path) = crate::logging::reopen_error_log(&value, &log_path)?
-                    .unwrap_or((f, log_path));
+                let (f, log_path) =
+                    crate::logging::reopen_error_log(&value, &log_path)?.unwrap_or((f, log_path));
                 redirect_error_log(f)?;
                 if let Some(max_size) = config.error_log_max_size {
                     start_error_log_size_limiter(
